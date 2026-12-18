@@ -23,8 +23,6 @@ import base64
 import functools
 import platform
 import re
-import platform
-import re
 import shutil
 import urllib.request
 import zipfile
@@ -286,6 +284,23 @@ def _image(png: bytes, caption: str = "") -> list:
             mimeType="image/png",
         )
     )
+    return blocks
+
+
+def _attach_images(blocks: list, paths: list) -> list:
+    """Append PNG files as image blocks so vision-capable clients can see them."""
+    for p in paths:
+        try:
+            png = Path(p).read_bytes()
+        except OSError:
+            continue
+        blocks.append(
+            ImageContent(
+                type="image",
+                data=base64.b64encode(png).decode("ascii"),
+                mimeType="image/png",
+            )
+        )
     return blocks
 
 
@@ -1141,7 +1156,7 @@ def defold_test_run(run_id: str = "", timeout: float = 90.0) -> str:
 
 
 @tool("read")
-def defold_screenshot_diff(scene: str, baseline_path: str = "", save_baseline: bool = False, tolerance: int = 0) -> str:
+def defold_screenshot_diff(scene: str, baseline_path: str = "", save_baseline: bool = False, tolerance: int = 0) -> list:
     """Visually compare a runtime screenshot against a stored baseline (Pillow).
 
     Captures the running game via Automation Bridge v2 and compares it pixel by
@@ -1157,6 +1172,8 @@ def defold_screenshot_diff(scene: str, baseline_path: str = "", save_baseline: b
 
     Artifacts under ai_work/artifacts/<run-id>/: shot.png (current capture),
     diff.png (channel difference + red outlines around reported regions).
+    The captures are also attached as image blocks (vision-ready), alongside
+    the JSON report.
     """
     from PIL import Image, ImageChops, ImageDraw
 
@@ -1173,18 +1190,23 @@ def defold_screenshot_diff(scene: str, baseline_path: str = "", save_baseline: b
     if baseline_path:
         base = Path(baseline_path).expanduser()
     else:
-        try:
-            base = Path(_default_project()) / ".baselines" / f"{scene}.png"
-        except DefoldError as e:
-            return _result("error", [f"No project resolved for default baseline: {e}"])
+        base = client.project_path / ".baselines" / f"{scene}.png"
     issues: list[str] = []
 
     if not base.exists():
         if save_baseline:
             base.parent.mkdir(parents=True, exist_ok=True)
             base.write_bytes(bytes(png))
-            return _result("ok", [f"No baseline; created {base}"], {"shot": str(shot_path), "baseline": str(base)})
-        return _result("error", [f"No baseline at {base}. Re-run with save_baseline=True to create it."], {"shot": str(shot_path)})
+            out = json.loads(_result("ok", [f"No baseline; created {base}"], {"shot": str(shot_path), "baseline": str(base)}))
+            return _attach_images(
+                [TextContent(type="text", text=json.dumps(out, indent=2, default=str))],
+                [shot_path],
+            )
+        out = json.loads(_result("error", [f"No baseline at {base}. Re-run with save_baseline=True to create it."], {"shot": str(shot_path)}))
+        return _attach_images(
+            [TextContent(type="text", text=json.dumps(out, indent=2, default=str))],
+            [shot_path],
+        )
 
     cur = Image.open(str(shot_path)).convert("RGB")
     ref = Image.open(str(base)).convert("RGB")
@@ -1247,7 +1269,10 @@ def defold_screenshot_diff(scene: str, baseline_path: str = "", save_baseline: b
     }
     out = json.loads(_result("ok", issues, {"shot": str(shot_path), "diff": str(diff_path), "baseline": str(base)}))
     out["comparison"] = comparison
-    return json.dumps(out, indent=2, default=str)
+    return _attach_images(
+        [TextContent(type="text", text=json.dumps(out, indent=2, default=str))],
+        [shot_path, diff_path],
+    )
 
 
 @tool("modify")
@@ -1929,11 +1954,12 @@ def _editor_gui_python() -> str:
 def _run_editor_gui(args: list) -> dict:
     """Run a tools/editor_gui.py subcommand and return its JSON payload."""
     py = _editor_gui_python()
-    script = Path(__file__).resolve().parents[1] / "editor_gui.py"
-    if not script.exists():  # fallback: canonical Phase A helper
-        fb = Path("C:/GAMEDEV/DEFOLD/TrickyChallenge/tools/editor_gui.py")
-        if fb.exists():
-            script = fb
+    script = Path(__file__).resolve().parent / "tools" / "editor_gui.py"
+    if not script.exists():
+        raise DefoldError(
+            "Editor GUI helper not found. Expected tools/editor_gui.py next to this server; "
+            "the defold_editor_* tools require that helper and an external Python with the GUI packages."
+        )
     try:
         proc = subprocess.run(
             [py, str(script), *args], capture_output=True, text=True, timeout=180
@@ -1966,7 +1992,10 @@ def defold_editor_screenshot(save_path: str = "") -> list:
 
     tmp_dir = tempfile.mkdtemp(prefix="defold_gui_")
     out_png = str(Path(tmp_dir) / "shot.png")
-    result = _run_editor_gui(["screenshot", "--out", out_png])
+    try:
+        result = _run_editor_gui(["screenshot", "--out", out_png])
+    except DefoldError as e:
+        return [TextContent(type="text", text=json.dumps({"success": False, "error": str(e)}, ensure_ascii=True))]
     if not result.get("ok"):
         return [TextContent(type="text", text=json.dumps({"success": False, **result}, ensure_ascii=True))]
     with open(out_png, "rb") as f:

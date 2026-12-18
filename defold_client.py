@@ -165,7 +165,7 @@ class DefoldClient:
                 return e.code, e.read()
             except Exception:
                 # The peer may close the connection while sending the error body.
-                return e.code, b
+                return e.code, b""
         except urllib.error.URLError as e:
             raise DefoldError(f"Cannot reach {url}: {e.reason}") from e
         except http.client.IncompleteRead as e:
@@ -377,6 +377,35 @@ class DefoldClient:
         m = re.search(r"Engine service started on port (\d+)", text)
         if m:
             return f"http://127.0.0.1:{m.group(1)}"
+        return self._scan_engine_port()
+
+    def _scan_engine_port(self) -> Optional[str]:
+        """Fallback: probe the listening ports of the dmengine process.
+
+        Some automation-bridge builds never print the console line above,
+        so the console regex alone is not reliable.
+        """
+        if platform.system() != "Windows":
+            return None
+        script = (
+            "$p = Get-Process dmengine -ErrorAction SilentlyContinue | Select-Object -First 1; "
+            "if ($p) { (Get-NetTCPConnection -OwningProcess $p.Id -State Listen).LocalPort }"
+        )
+        try:
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", script],
+                capture_output=True, text=True, timeout=5,
+            ).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        for line in out.split():
+            try:
+                port = int(line)
+            except ValueError:
+                continue
+            status, _ = self._request("GET", "/ping", base=f"http://127.0.0.1:{port}", timeout=2)
+            if status == 200:
+                return f"http://127.0.0.1:{port}"
         return None
 
     def _engine_get(self, path: str) -> tuple[int, bytes]:

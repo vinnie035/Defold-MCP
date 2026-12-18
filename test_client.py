@@ -93,20 +93,51 @@ def main() -> int:
         except DefoldError:
             _check("connect to dead port raises", True)
 
+        # screenshot-diff tool: vision-ready image blocks + JSON report
+        try:
+            import server as _srv
+        except ModuleNotFoundError:
+            print("[SKIP] screenshot-diff tool checks: server import failed; "
+                  "install requirements.txt to run them")
+        else:
+            _orig_client = _srv._client
+            _srv._client = lambda: client
+            try:
+                import json as _json
+                res1 = _srv.defold_screenshot_diff(scene="mockscene", save_baseline=True)
+                ok1 = _check("diff: baseline creation attaches the shot",
+                             isinstance(res1, list)
+                             and sum(getattr(b, "type", None) == "image" for b in res1) == 1)
+                res2 = _srv.defold_screenshot_diff(scene="mockscene")
+                ok2 = _check("diff: comparison attaches shot + diff images",
+                             isinstance(res2, list)
+                             and sum(getattr(b, "type", None) == "image" for b in res2) == 2)
+                txt = _json.loads(next(b.text for b in res2 if getattr(b, "type", None) == "text"))
+                ok3 = _check("diff: identical capture -> 0 changed pixels",
+                             txt.get("comparison", {}).get("changed_pixels") == 0)
+                failures += (0 if ok1 else 1) + (0 if ok2 else 1) + (0 if ok3 else 1)
+            finally:
+                _srv._client = _orig_client
+
     finally:
         mock.stop()
 
     # --- Pure logic checks (no editor required) ---
-    import server as _srv
-    lock_en = "copy failed: dmengine.exe is being used by another process."
-    lock_fr = ("java.io.FileNotFoundException: dmengine.exe "
-               "(Le processus ne peut pas acc\u00e9der au fichier car il est utilis\u00e9 par un autre processus).")
-    no_ctx = "some.dll is being used by another process."
-    unrelated = "Bob failed with exit code 1"
-    failures += 0 if _check("lock detect: English + dmengine ctx", _srv._is_engine_copy_lock(lock_en)) else 1
-    failures += 0 if _check("lock detect: French + dmengine ctx", _srv._is_engine_copy_lock(lock_fr)) else 1
-    failures += 0 if _check("lock detect: no dmengine context -> False", not _srv._is_engine_copy_lock(no_ctx)) else 1
-    failures += 0 if _check("lock detect: unrelated error -> False", not _srv._is_engine_copy_lock(unrelated)) else 1
+    try:
+        import server as _srv
+    except ModuleNotFoundError as e:
+        print(f"[SKIP] lock-detect checks: server import failed ({e}); "
+              "install requirements.txt to run them")
+    else:
+        lock_en = "copy failed: dmengine.exe is being used by another process."
+        lock_fr = ("java.io.FileNotFoundException: dmengine.exe "
+                   "(Le processus ne peut pas acc\u00e9der au fichier car il est utilis\u00e9 par un autre processus).")
+        no_ctx = "some.dll is being used by another process."
+        unrelated = "Bob failed with exit code 1"
+        failures += 0 if _check("lock detect: English + dmengine ctx", _srv._is_engine_copy_lock(lock_en)) else 1
+        failures += 0 if _check("lock detect: French + dmengine ctx", _srv._is_engine_copy_lock(lock_fr)) else 1
+        failures += 0 if _check("lock detect: no dmengine context -> False", not _srv._is_engine_copy_lock(no_ctx)) else 1
+        failures += 0 if _check("lock detect: unrelated error -> False", not _srv._is_engine_copy_lock(unrelated)) else 1
 
     print()
     if failures:
