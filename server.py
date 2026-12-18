@@ -46,6 +46,8 @@ from mcp.types import (
 )
 
 from defold_client import DefoldClient, DefoldError
+import engine_proto
+import resources as dres
 
 def _candidate_roots() -> list[Path]:
     """Directories to scan for Defold projects (``game.project`` files).
@@ -2092,6 +2094,349 @@ def defold_editor_key(combo: str) -> str:
     except DefoldError as e:
         return json.dumps({"success": False, "error": str(e)}, ensure_ascii=True)
     return json.dumps(result, indent=2, default=str, ensure_ascii=True)
+
+
+# ---------------------------------------------------------------------------
+# File-level resource tools + engine commands.
+# Ported from https://github.com/Fulviuus/defold-mcp (TypeScript).
+# ---------------------------------------------------------------------------
+
+def _project_root() -> Path:
+    return _client().project_path
+
+
+@tool("read")
+def defold_list_resources(type: str = "", name_contains: str = "", limit: int = 200, offset: int = 0) -> str:
+    """List files in the Defold project with their resource types.
+
+    Skips build output, ``.internal`` and VCS directories. ``type`` filters by
+    resource type (``collection``, ``script``, ``lua_module``, ``gui``,
+    ``atlas``, ``image``, ...), ``name_contains`` is a case-insensitive
+    substring filter on the path.
+    """
+    root = _project_root()
+    needle = name_contains.lower()
+    items: list[dict] = []
+    for rel in dres.walk_files(root):
+        rtype = dres.resource_type_of(rel)
+        if type and rtype != type:
+            continue
+        p = "/" + rel
+        if needle and needle not in p.lower():
+            continue
+        items.append({"path": p, "type": rtype})
+    items.sort(key=lambda r: r["path"])
+    return json.dumps(
+        {"project_root": str(root), "total": len(items),
+         "offset": offset, "limit": limit, "items": items[offset:offset + limit]},
+        indent=2,
+    )
+
+
+@tool("read")
+def defold_parse_resource(path: str, embedded_depth: int = 2) -> str:
+    """Parse a Defold resource file into structured JSON.
+
+    - Text-format resources (``.collection``, ``.go``, ``.gui``, ``.atlas``,
+      ``.tilemap``, ``.particlefx``, ``.input_binding``, ...) are parsed from
+      protobuf text format; embedded component ``data`` is parsed recursively
+      up to ``embedded_depth`` levels.
+    - Lua files (``.script``, ``.gui_script``, ``.render_script``, ``.lua``)
+      return an outline: functions with line numbers, ``go.property``
+      definitions, required modules and message ids compared in on_message.
+    - ``game.project`` returns all sections and keys.
+    """
+    root = _project_root()
+    rel = dres.normalize_path(path)
+    try:
+        abs_path = dres.resolve_abs(root, rel)
+    except dres.ResourceError as e:
+        return json.dumps({"success": False, "error": str(e)}, indent=2)
+    if not abs_path.is_file():
+        return json.dumps(
+            {"success": False,
+             "error": f"Could not read '{rel}'. Use defold_list_resources to find valid paths."},
+            indent=2,
+        )
+    try:
+        text = abs_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return json.dumps({"success": False, "error": f"'{rel}' is not a text file."}, indent=2)
+    ext = abs_path.suffix.lstrip(".").lower()
+    if abs_path.name == "game.project":
+        ini = dres.parse_ini(text)
+        sections = {s: dres.ini_get_section(ini, s) for s in dres.ini_sections(ini)}
+        return json.dumps({"kind": "game_project", "path": rel, "sections": sections}, indent=2)
+    if ext in dres.LUA_LIKE_EXTS:
+        return json.dumps(dres.outline_lua(rel, text), indent=2)
+    try:
+        parsed = dres.parse_embedded_data(dres.parse_text_proto(text), embedded_depth)
+    except dres.ResourceError as e:
+        return json.dumps({"success": False, "error": str(e)}, indent=2)
+    return json.dumps(
+        {"kind": "resource", "path": rel, "type": dres.resource_type_of(rel.lstrip("/")),
+         "data": parsed},
+        indent=2,
+    )
+
+
+@tool("modify")
+def defold_create_resource(path: str, template: str = "", overwrite: bool = False) -> str:
+    """Create a new Defold file from a minimal valid template.
+
+    Supported templates: script, gui_script, render_script, lua, go,
+    collection, gui, atlas, input_binding. The template is inferred from the
+    file extension (``/main/player.script`` -> script); pass ``template``
+    explicitly when the extension is ambiguous. Fails if the file already
+    exists unless ``overwrite=true``.
+
+    Notes: a ``.script`` must be attached to a game object component to run;
+    a ``.gui_script`` must be set as the script of a ``.gui`` scene.
+    """
+    root = _project_root()
+    rel = dres.normalize_path(path)
+    tmpl = template or dres.template_type_from_path(rel)
+    if not tmpl or tmpl not in dres.TEMPLATES:
+        return json.dumps(
+            {"success": False,
+             "error": f"Cannot infer template from '{rel}'. Pass one of: "
+                      + ", ".join(sorted(dres.TEMPLATES))},
+            indent=2,
+        )
+    expected_ext = dres.TEMPLATE_EXTENSIONS[tmpl]
+    if not rel.lower().endswith(expected_ext):
+        return json.dumps(
+            {"success": False,
+             "error": f"Template '{tmpl}' files use the {expected_ext} extension, "
+                      f"but the path is '{rel}'."},
+            indent=2,
+        )
+    try:
+        abs_path = dres.resolve_abs(root, rel)
+    except dres.ResourceError as e:
+        return json.dumps({"success": False, "error": str(e)}, indent=2)
+    if abs_path.exists() and not overwrite:
+        return json.dumps(
+            {"success": False, "error": f"'{rel}' already exists. Pass overwrite=true to replace it."},
+            indent=2,
+        )
+    abs_path.parent.mkdir(parents=True, exist_ok=True)
+    abs_path.write_text(dres.TEMPLATES[tmpl], encoding="utf-8")
+    hint = ""
+    if tmpl == "script":
+        hint = "\nAttach it to a game object (component in a .go file or embedded in a .collection) to run it."
+    elif tmpl == "gui_script":
+        hint = '\nReference it from a .gui scene ("script" field) to run it.'
+    return f"Created {rel} ({tmpl} template) at {abs_path}.{hint}"
+
+
+@tool("read")
+def defold_find_references(resource_path: str, limit: int = 200) -> str:
+    """Find files that reference a given resource path.
+
+    Scans text-based project files (collections, game objects, GUIs, scripts,
+    materials, game.project, ...) for the resource path string (e.g.
+    ``/main/player.go``). For Lua modules it also searches the dotted require
+    form (``main.player``). Useful before renaming/deleting an asset.
+    """
+    root = _project_root()
+    target = dres.normalize_path(resource_path)
+    needles = [target]
+    if target.endswith(".lua"):
+        needles.append(target[1:-len(".lua")].replace("/", "."))
+    matches: list[dict] = []
+    done = False
+    for rel in dres.walk_files(root):
+        ext = rel.rsplit(".", 1)[-1].lower() if "." in rel else ""
+        if ext not in dres.TEXT_RESOURCE_EXTS and Path(rel).name != "game.project":
+            continue
+        if "/" + rel == target:
+            continue  # skip the file itself
+        abs_path = root / rel
+        try:
+            text = abs_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if not any(n in text for n in needles):
+            continue
+        for i, line in enumerate(text.splitlines(), start=1):
+            for n in needles:
+                if n in line:
+                    matches.append({"file": "/" + rel, "line": i,
+                                    "text": line.strip()[:200], "matched": n})
+                    if len(matches) >= limit:
+                        done = True
+                        break
+            if done:
+                break
+        if done:
+            break
+    if not matches:
+        return (f"No references to {target} found in project text files. "
+                "(Dynamic references built at runtime, e.g. via msg.url() strings, may not be detectable.)")
+    by_file: dict[str, list[dict]] = {}
+    for m in matches:
+        by_file.setdefault(m["file"], []).append(m)
+    lines = [f"# References to {target} ({len(matches)})", ""]
+    for file, ms in by_file.items():
+        lines.append(f"## {file}")
+        lines += [f"- line {m['line']}: {m['text']}" for m in ms]
+        lines.append("")
+    if done:
+        lines.append(f"(Stopped at limit={limit}; there may be more references.)")
+    return "\n".join(lines)
+
+
+@tool("read")
+def defold_get_settings(section: str = "", key: str = "") -> str:
+    """Read settings from the project's game.project file.
+
+    With no arguments returns all sections and keys. Pass ``section`` for one
+    section (``project``, ``display``, ``bootstrap``, ``input``, ``physics``,
+    ``android``, ``ios``, ...), and optionally ``key`` for a single value.
+    """
+    gp = _project_root() / "game.project"
+    if not gp.is_file():
+        return json.dumps({"success": False, "error": "game.project not found."}, indent=2)
+    ini = dres.parse_ini(gp.read_text(encoding="utf-8"))
+    if key and not section:
+        return json.dumps({"success": False, "error": "`key` requires `section`."}, indent=2)
+    if section:
+        values = dres.ini_get_section(ini, section)
+        if not values:
+            available = ", ".join(dres.ini_sections(ini)) or "(none)"
+            return json.dumps(
+                {"success": False,
+                 "error": f"Section [{section}] not found or empty. Available: {available}."},
+                indent=2,
+            )
+        if key:
+            value = dres.ini_get(ini, section, key)
+            if value is None:
+                return json.dumps(
+                    {"success": False,
+                     "error": f"Key '{key}' not found in [{section}]. Existing: "
+                              + ", ".join(values)},
+                    indent=2,
+                )
+            return json.dumps({"section": section, "key": key, "value": value}, indent=2)
+        return json.dumps({"section": section, "values": values}, indent=2)
+    all_sections = {s: dres.ini_get_section(ini, s) for s in dres.ini_sections(ini)}
+    return json.dumps(all_sections, indent=2)
+
+
+@tool("modify")
+def defold_set_setting(section: str, key: str, value: str = "", remove: bool = False) -> str:
+    """Set or remove a single key in game.project.
+
+    Preserves file ordering and comments; creates the section if needed.
+    Examples: section="display", key="width", value="1280"; or
+    ``remove=true`` to delete a key so the engine default applies again.
+
+    Note: engine bootstrap keys (bootstrap.main_collection, bootstrap.render,
+    input.game_binding, input.gamepads, display.display_profiles,
+    bootstrap.debug_init_script) store COMPILED resource paths with a trailing
+    "c" (e.g. "/main/main.collectionc"); passing the source path appends the
+    trailing c automatically.
+    """
+    gp = _project_root() / "game.project"
+    if not gp.is_file():
+        return json.dumps({"success": False, "error": "game.project not found."}, indent=2)
+    ini = dres.parse_ini(gp.read_text(encoding="utf-8"))
+    old_value = dres.ini_get(ini, section, key)
+    if remove:
+        if not dres.ini_remove(ini, section, key):
+            return json.dumps(
+                {"success": False,
+                 "error": f"Key '{key}' does not exist in [{section}]; nothing to remove."},
+                indent=2,
+            )
+        gp.write_text(dres.serialize_ini(ini), encoding="utf-8")
+        return f"Removed [{section}] {key} (was: {old_value or 'unset'})."
+    if not value:
+        return json.dumps(
+            {"success": False, "error": "Provide `value`, or set remove=true."}, indent=2
+        )
+    new_value = value
+    note = ""
+    compiled_ext = dres.COMPILED_RESOURCE_SETTINGS.get(f"{section}.{key}")
+    if compiled_ext and new_value.endswith(compiled_ext):
+        new_value += "c"
+        note = (f"\nNote: {section}.{key} stores the compiled resource path, "
+                'so a trailing "c" was appended.')
+    dres.ini_set(ini, section, key, new_value)
+    gp.write_text(dres.serialize_ini(ini), encoding="utf-8")
+    return (f"Set [{section}] {key} = {new_value}"
+            + (f" (was: {old_value})" if old_value is not None else " (new key)") + note)
+
+
+_ENGINE_COMMANDS = {
+    "reboot", "toggle_profile", "toggle_physics_debug", "start_record",
+    "stop_record", "set_update_frequency", "set_vsync", "resume_rendering",
+    "hide_app", "exit",
+}
+
+
+@tool("modify")
+def defold_engine_command(
+    command: str,
+    frequency: Optional[int] = None,
+    swap_interval: Optional[int] = None,
+    file_name: str = "",
+    frame_period: int = 2,
+    fps: int = 30,
+    exit_code: int = 0,
+    reboot_args: Optional[list] = None,
+) -> str:
+    """Send a @system command to the running game via the engine service.
+
+    Commands:
+    - ``toggle_profile`` / ``toggle_physics_debug``: show/hide profiler / physics debug
+    - ``set_update_frequency``: frame cap (requires ``frequency``; 0 = uncapped)
+    - ``set_vsync``: swap interval (requires ``swap_interval``)
+    - ``start_record`` / ``stop_record``: record gameplay video to an ``.ivf``
+      file (start requires ``file_name``; optional ``frame_period``, ``fps``)
+    - ``reboot``: restart the engine (optional ``reboot_args``, max 6)
+    - ``resume_rendering`` / ``hide_app``: window controls
+    - ``exit``: terminate the game (``exit_code``, default 0)
+
+    Requires the game to be running (debug build with the engine service).
+    """
+    if command not in _ENGINE_COMMANDS:
+        return json.dumps(
+            {"success": False,
+             "error": f"Unknown command '{command}'. Available: {', '.join(sorted(_ENGINE_COMMANDS))}."},
+            indent=2,
+        )
+    try:
+        if command == "set_update_frequency":
+            if frequency is None:
+                raise dres.ResourceError("set_update_frequency requires `frequency` (e.g. 60).")
+            payload = engine_proto.encode_set_update_frequency(frequency)
+        elif command == "set_vsync":
+            if swap_interval is None:
+                raise dres.ResourceError("set_vsync requires `swap_interval` (e.g. 1).")
+            payload = engine_proto.encode_set_vsync(swap_interval)
+        elif command == "start_record":
+            if not file_name:
+                raise dres.ResourceError('start_record requires `file_name` (e.g. "recording.ivf").')
+            payload = engine_proto.encode_start_record(file_name, frame_period, fps)
+        elif command == "reboot":
+            payload = engine_proto.encode_reboot(reboot_args or [])
+        elif command == "exit":
+            payload = engine_proto.encode_exit(exit_code)
+        else:
+            payload = engine_proto.encode_empty()
+    except (dres.ResourceError, ValueError) as e:
+        return json.dumps({"success": False, "error": str(e)}, indent=2)
+    try:
+        _client().engine_post("@system", command, payload)
+    except DefoldError as e:
+        return json.dumps({"success": False, "error": str(e)}, indent=2)
+    msg = f"Sent {command} to the running engine."
+    if command == "start_record":
+        msg += f" Recording to {file_name} (relative to the game's working directory)."
+    return msg
 
 
 if __name__ == "__main__":

@@ -1,19 +1,42 @@
 # Defold MCP Server
 
-An **MCP** (Model Context Protocol) server for the **Defold** engine. It lets an
-AI agent drive the Defold editor and the running game: compile, run, read logs,
-capture screenshots, search the API docs, and control the game via the
-**Automation Bridge v2** (scene inspection, input, video recording, events,
-states, commands, markers).
+An **MCP** (Model Context Protocol) server for the **Defold** engine (**71 tools**).
+It lets an AI agent drive the Defold editor and the running game: compile, run,
+read logs, capture screenshots, search the API docs, and control the game via
+the **Automation Bridge v2** (scene inspection, input, video recording, events,
+states, commands, markers). On top of live control it also works directly on the
+project **files** — create/parse/list resources, find references, edit
+`game.project` — so an agent can build content as well as test it.
 
 > Defold is designed for HTTP automation: the editor exposes a local server
 > (port stored in `.internal/editor.port`) and a debug build exposes an "engine
 > service". This MCP is a thin HTTP client over those two surfaces.
 
+> **Credits**: the file-level tools (`defold_list_resources`, `defold_parse_resource`,
+> `defold_create_resource`, `defold_find_references`, `defold_get_settings`,
+> `defold_set_setting`, `defold_engine_command`) and their parsing/encoding helpers
+> are Python ports of [Fulviuus/defold-mcp](https://github.com/Fulviuus/defold-mcp)
+> by Fulviuus (TypeScript, MIT).
+
+## Contents
+
+- [Generic, project-agnostic server](#generic-project-agnostic-server)
+- [Project resolution](#project-resolution)
+- [Files](#files)
+- [Exposed tools](#exposed-tools) — incl. [Editor GUI automation](#editor-gui-automation-defold_editor-os-level) and [Project files & engine commands](#project-files--engine-commands-ported-from-fulviuusdefold-mcp)
+- [Installation](#installation)
+- [Configuration](#configuration)
+- [Privilege levels & read-only mode](#privilege-levels--read-only-mode)
+- [Typical usage (by an agent)](#typical-usage-by-an-agent)
+- [Known limitations](#known-limitations)
+- [Important notes](#important-notes)
+- [Tests (without Defold installed)](#tests-without-defold-installed)
+- [License](#license)
+
 ## Generic, project-agnostic server
 
-This server lives in a **single shared location** (e.g. `C:\GAMEDEV\DEFOLD\defold-mcp`),
-**not** inside each project. It is configured **once** in your MCP client and
+This server lives in a **single shared location** (any folder outside your
+projects, e.g. `<shared-folder>/defold-mcp`), **not** inside each project. It is configured **once** in your MCP client and
 works for **any** Defold project. The active project is resolved
 **automatically** at runtime — no per-project setup, no `.bat`, no hardcoded
 path, no required env var.
@@ -45,7 +68,7 @@ A plain-text file (gitignored) containing the absolute path to a Defold
 project, e.g.:
 
 ```
-C:\GAMEDEV\DEFOLD\MyGameProject
+/path/to/MyGameProject
 ```
 
 It is used **only** when no editor is open. Update it when you switch projects
@@ -58,6 +81,8 @@ machine-specific absolute path.
 |---|---|
 | `defold_client.py` | HTTP client (editor + engine service). No MCP dependency, testable standalone. |
 | `server.py` | MCP server (FastMCP) exposing the tools. |
+| `resources.py` | File-level resource helpers (text-proto parser, Lua outline, game.project INI, templates). Port of [Fulviuus/defold-mcp](https://github.com/Fulviuus/defold-mcp). |
+| `engine_proto.py` | Minimal proto2 encoder for engine `@system` commands. Port of Fulviuus/defold-mcp. |
 | `mock_editor.py` | Simulated editor + engine service for testing without Defold. |
 | `test_client.py` | Client tests against the mock. |
 | `requirements.txt` | Dependencies. |
@@ -132,6 +157,20 @@ machine-specific absolute path.
 | `defold_bridge_metal` | Metal GPU trace (macOS only). |
 | `defold_bridge_metal_status` | Metal trace status. |
 | `defold_bridge_metal_stop` | Stop the Metal trace. |
+
+### Project files & engine commands (ported from [Fulviuus/defold-mcp](https://github.com/Fulviuus/defold-mcp))
+
+Work directly on project files (no editor required) and drive the engine service.
+
+| Tool | Description |
+|---|---|
+| `defold_list_resources` | List project files with their resource types (filters + pagination). |
+| `defold_parse_resource` | Parse a resource to structured JSON: text-proto for collections/.go/.gui/…, Lua outline (functions, `go.property`, requires, handled messages) for scripts, sections for `game.project`. |
+| `defold_create_resource` | Create a file from a minimal valid template (script, gui_script, render_script, lua, go, collection, gui, atlas, input_binding). |
+| `defold_find_references` | Find files referencing a resource (incl. dotted Lua require form). |
+| `defold_get_settings` | Read `game.project` sections/keys. |
+| `defold_set_setting` | Set/remove a `game.project` key, preserving ordering and comments (auto-appends the compiled `c` suffix on bootstrap keys). |
+| `defold_engine_command` | Send a `@system` command to the running game: profiler, physics debug, frame cap, vsync, `.ivf` recording, reboot, exit. |
 ### Editor GUI automation (`defold_editor_*`, OS level)
 
 No native editor API exists for driving the UI, so these tools automate the
@@ -173,8 +212,8 @@ capture offset is applied internally by the tools.
 **1. Clone the server once, in a shared folder outside any project:**
 
 ```bash
-git clone https://github.com/vinnie035/Defold-MCP.git C:\GAMEDEV\DEFOLD\defold-mcp
-cd C:\GAMEDEV\DEFOLD\defold-mcp
+git clone https://github.com/vinnie035/Defold-MCP.git <shared-folder>/defold-mcp
+cd <shared-folder>/defold-mcp
 ```
 
 **2. Create and fill the server venv:**
@@ -204,7 +243,7 @@ Install the official [`automation-bridge`](https://github.com/defold/extension-a
 Create a plain-text file next to `server.py` containing the absolute path of your current project (fallback when no editor is open):
 
 ```
-C:\GAMEDEV\DEFOLD\MyGameProject
+/path/to/MyGameProject
 ```
 
 It is gitignored because it holds a machine-specific path.
@@ -223,9 +262,9 @@ Every tool is registered with a privilege level (`ToolAnnotations`):
 
 | Level | Meaning | Tools |
 |---|---|---|
-| **read** | no side effects (`readOnlyHint=true`) | `defold_status`, `console`, `ref`, `engine_info`, `preview`, `screenshot`, all read-only `bridge_*` queries, `defold_editor_screenshot`, `defold_editor_find` |
+| **read** | no side effects (`readOnlyHint=true`) | `defold_status`, `console`, `ref`, `engine_info`, `preview`, `screenshot`, all read-only `bridge_*` queries, `defold_editor_screenshot`, `defold_editor_find`, `defold_list_resources`, `defold_parse_resource`, `defold_find_references`, `defold_get_settings` |
 | **verify** | runs a build/run to check state (idempotent) | `compile`, `clean_build`, `run` |
-| **modify** | changes editor/game state | `open_project`, `stop`, `hot_reload`, `inject_input`, bridge input/pointer/recording/marker/metal ops, `defold_editor_click` / `defold_editor_type` / `defold_editor_key` |
+| **modify** | changes editor/game state | `open_project`, `stop`, `hot_reload`, `inject_input`, bridge input/pointer/recording/marker/metal ops, `defold_editor_click` / `defold_editor_type` / `defold_editor_key`, `defold_create_resource`, `defold_set_setting`, `defold_engine_command` |
 | **privileged** | arbitrary app-command dispatch (potentially destructive) | `bridge_command`, `bridge_command_cancel` |
 
 Set the env var **`DEFOLD_MCP_READONLY=1`** on the server to gate every
@@ -258,6 +297,11 @@ Dynamic commands: `defold_editor_command(op, params)` exposes every `/command/*`
 8. `defold_bridge_scene` / `defold_bridge_click` / `defold_bridge_key` — inspect and drive the game via the Automation Bridge v2.
 9. `defold_test_run` — run DefTest and collect pass/failure results.
 
+To **build** content (no editor strictly required): `defold_list_resources` →
+`defold_create_resource` (scripts, collections, GUI…) → `defold_parse_resource`
+/ `defold_find_references` to inspect and wire it in → `defold_compile` +
+`defold_run` + the bridge tools to verify it live.
+
 ## Known limitations
 
 Documented from the full end-to-end verification (2026-10-27, Windows):
@@ -285,6 +329,12 @@ Documented from the full end-to-end verification (2026-10-27, Windows):
 - **Last full verification (2026-10-27)**: all 64 tools exercised end-to-end
   against a live editor + running game on Windows (Automation Bridge v2). The
   two environment-dependent caveats are in [Known limitations](#known-limitations).
+- **File-level tools verification (2026-12-18)**: the 7 ported tools
+  ([Fulviuus/defold-mcp](https://github.com/Fulviuus/defold-mcp)) were tested live
+  against a real project: resource listing/parsing, reference finding, resource
+  creation (with cleanup), `game.project` read/write round-trip (byte-identical
+  restore), and engine commands (profiler, frame cap, vsync, exit) with a running
+  game.
 - **Automatic project detection**: the active project follows the Defold editor
   that is open. Close one project and open another, and the next tool call
   targets the new project — no server restart, no config change.

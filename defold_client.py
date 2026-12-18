@@ -432,6 +432,15 @@ class DefoldClient:
             raise DefoldError(f"engine /state: HTTP {status}")
         return self._json(body)
 
+    def engine_post(self, socket: str, message: str, payload: bytes = b"") -> None:
+        """POST a protobuf payload to the engine service /post/<socket>/<message>."""
+        url = self.engine_service_url()
+        if not url:
+            raise DefoldError("No running engine service found. Run the game first (defold_run).")
+        status, _ = self._request("POST", f"/post/{socket}/{message}", data=payload, base=url)
+        if status != 200:
+            raise DefoldError(f"engine post {socket}/{message}: HTTP {status}")
+
     # ------------------------------------------------------------------ #
     # Automation Bridge v2 (running game)
     # ------------------------------------------------------------------ #
